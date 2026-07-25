@@ -1,7 +1,7 @@
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
-import Landing from '@/pages/Landing'
-import Login from '@/pages/Login'
-import Signup from '@/pages/Signup'
+import Landing from './pages/Landing'
+import Login from './pages/Login'
+import Signup from './pages/Signup'
 import { AuthProvider } from './contextapi/authContext'
 
 function App() {

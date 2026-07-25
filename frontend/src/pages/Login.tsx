@@ -1,7 +1,7 @@
 // src/pages/Login.tsx
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '@/contextapi/authContext';
+import { useAuth } from '../contextapi/authContext';
 
 export default function Login() {
   const [email, setEmail] = useState('');

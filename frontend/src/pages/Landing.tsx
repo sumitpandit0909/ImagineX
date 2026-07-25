@@ -1,10 +1,10 @@
 // src/pages/Landing.tsx
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '@/contextapi/authContext';
-import { useAppDispatch } from '@/store/hooks';
-import { createJob, modifyPrompt } from '@/store/jobsSlice';
-import heroImg from '@/assets/hero_generation.png';
+import { useAuth } from '../contextapi/authContext';
+import { useAppDispatch } from '../store/hooks';
+import { createJob, modifyPrompt } from '../store/jobsSlice';
+import heroImg from '../assets/hero_generation.png';
 
 export default function Landing() {
   const navigate = useNavigate();
@@ -21,7 +21,7 @@ export default function Landing() {
   const [generationStatus, setGenerationStatus] = useState<'idle' | 'loading' | 'success' | 'failed'>('idle');
   const [progressMessage, setProgressMessage] = useState<string>('');
   const [generatedImages, setGeneratedImages] = useState<{ id: string; status: string; image_url: string }[]>([]);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [, setActiveJobId] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
@@ -64,7 +64,7 @@ export default function Landing() {
       }
     });
 
-    sse.addEventListener('job completed ', (e: MessageEvent) => {
+    sse.addEventListener('job completed ', () => {
       setGenerationStatus('success');
       setProgressMessage('Generation completed!');
       sse.close();
