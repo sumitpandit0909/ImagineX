@@ -1,10 +1,23 @@
 // src/pages/Landing.tsx
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contextapi/authContext';
 import { useAppDispatch } from '../store/hooks';
 import { createJob, modifyPrompt } from '../store/jobsSlice';
 import heroImg from '../assets/hero_generation.png';
+
+interface StreamedImage {
+  id: string;
+  jobId: string;
+  status: string;
+  image_url: string;
+  prompt: string;
+}
+
+interface ActiveJob {
+  jobId: string;
+  prompt: string;
+}
 
 export default function Landing() {
   const navigate = useNavigate();
@@ -17,38 +30,43 @@ export default function Landing() {
   const [aspectRatio, setAspectRatio] = useState<string>('1:1');
   const [isRefining, setIsRefining] = useState<boolean>(false);
 
-  // Generation progress states
-  const [generationStatus, setGenerationStatus] = useState<'idle' | 'loading' | 'success' | 'failed'>('idle');
+  // Streaming state — images accumulate across jobs
+  const [streamedImages, setStreamedImages] = useState<StreamedImage[]>([]);
+  const [activeJobs, setActiveJobs] = useState<ActiveJob[]>([]);
   const [progressMessage, setProgressMessage] = useState<string>('');
-  const [generatedImages, setGeneratedImages] = useState<{ id: string; status: string; image_url: string }[]>([]);
-  const [, setActiveJobId] = useState<string | null>(null);
 
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const eventSourceRef = useRef<Map<string, EventSource>>(new Map());
 
-  // Clean up SSE stream on unmount
+  // Clean up all SSE connections on unmount
   useEffect(() => {
     return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
+      eventSourceRef.current.forEach((sse) => sse.close());
+      eventSourceRef.current.clear();
     };
   }, []);
 
-  const connectSSE = (jobId: string) => {
-    // Close existing connection if any
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
+  const connectSSE = useCallback((jobId: string, prompt: string) => {
+    // Close existing connection for this job if any
+    const existing = eventSourceRef.current.get(jobId);
+    if (existing) {
+      existing.close();
     }
 
     const sse = new EventSource(`/api/job/${jobId}/stream`);
-    eventSourceRef.current = sse;
+    eventSourceRef.current.set(jobId, sse);
 
     sse.addEventListener('image ready ', (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data);
-        setGeneratedImages(prev => {
+        setStreamedImages(prev => {
           if (prev.some(img => img.id === data.id)) return prev;
-          return [...prev, { id: data.id, status: data.status, image_url: data.image_url }];
+          return [...prev, {
+            id: data.id,
+            jobId,
+            status: data.status,
+            image_url: data.image_url,
+            prompt
+          }];
         });
       } catch (err) {
         console.error('Error parsing SSE data:', err);
@@ -58,6 +76,16 @@ export default function Landing() {
     sse.addEventListener('image failed ', (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data);
+        setStreamedImages(prev => {
+          if (prev.some(img => img.id === data.id)) return prev;
+          return [...prev, {
+            id: data.id,
+            jobId,
+            status: 'failed',
+            image_url: '',
+            prompt
+          }];
+        });
         setProgressMessage(`Image generation failed: ${data.error_message}`);
       } catch (err) {
         console.error('Error parsing SSE fail data:', err);
@@ -65,15 +93,19 @@ export default function Landing() {
     });
 
     sse.addEventListener('job completed ', () => {
-      setGenerationStatus('success');
-      setProgressMessage('Generation completed!');
+      setActiveJobs(prev => prev.filter(j => j.jobId !== jobId));
       sse.close();
+      eventSourceRef.current.delete(jobId);
     });
 
-    sse.onerror = (err) => {
-      console.error('SSE connection error:', err);
+    sse.onerror = () => {
+      // Connection lost — remove from active jobs after timeout
+      setTimeout(() => {
+        setActiveJobs(prev => prev.filter(j => j.jobId !== jobId));
+        eventSourceRef.current.delete(jobId);
+      }, 10000);
     };
-  };
+  }, []);
 
   const handleRefine = async () => {
     if (!previewPrompt.trim() || isRefining) return;
@@ -81,9 +113,10 @@ export default function Landing() {
     try {
       const refined = await dispatch(modifyPrompt(previewPrompt)).unwrap();
       setPreviewPrompt(refined);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to refine prompt:', err);
-      alert('Failed to refine prompt: ' + (err || 'Server error'));
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      alert('Failed to refine prompt: ' + message);
     } finally {
       setIsRefining(false);
     }
@@ -98,31 +131,30 @@ export default function Landing() {
       return;
     }
 
-    setGenerationStatus('loading');
-    setProgressMessage('Initializing...');
-    setGeneratedImages([]);
-    setActiveJobId(null);
+    const currentPrompt = previewPrompt;
+    setProgressMessage('Queueing image synthesis job...');
 
     try {
-      const finalPrompt = previewPrompt;
-
-      setProgressMessage('Queueing image synthesis job...');
       const jobResult = await dispatch(createJob({
-        prompt: finalPrompt,
+        prompt: currentPrompt,
         image_ratio: aspectRatio,
         num_images: numImages
       })).unwrap();
 
       const jobId = jobResult.job_id;
-      setActiveJobId(jobId);
+      setActiveJobs(prev => [...prev, { jobId, prompt: currentPrompt }]);
       setProgressMessage('Synthesizing image pixels...');
 
       // Connect EventSource to stream updates
-      connectSSE(jobId);
-    } catch (err: any) {
-      setGenerationStatus('failed');
-      setProgressMessage(err || 'Failed to start generation');
+      connectSSE(jobId, currentPrompt);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to start generation';
+      setProgressMessage(message);
     }
+  };
+
+  const removeImage = (id: string) => {
+    setStreamedImages(prev => prev.filter(img => img.id !== id));
   };
 
   return (
@@ -185,7 +217,7 @@ export default function Landing() {
           <div className="absolute top-1/3 left-1/4 w-[300px] h-[300px] bg-purple-500/10 rounded-full blur-[100px] pointer-events-none" />
 
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-            <div className="grid lg:grid-cols-12 gap-12 lg:gap-8 items-center">
+            <div className="grid lg:grid-cols-12 gap-12 lg:gap-8 items-start">
               {/* Left Column: Text & Prompt Box */}
               <div className="lg:col-span-7 flex flex-col gap-6 text-center lg:text-left">
                 <div className="inline-flex self-center lg:self-start items-center gap-2 bg-slate-900 border border-slate-800 rounded-full py-1.5 px-4 text-xs font-semibold text-indigo-400">
@@ -204,7 +236,7 @@ export default function Landing() {
                   Translate your wild thoughts into hyper-realistic digital masterpieces. Enhanced by Prompt Refinement technology.
                 </p>
 
-                {/* Prompt input */}
+                {/* Prompt input — always enabled */}
                 <form onSubmit={handleTryGenerate} className="mt-4 max-w-xl w-full mx-auto lg:mx-0 space-y-4">
                   <div className="flex flex-col sm:flex-row gap-3 p-2 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-xl backdrop-blur-sm focus-within:border-indigo-500/55 transition-colors">
                     <textarea
@@ -212,14 +244,14 @@ export default function Landing() {
                       value={previewPrompt}
                       onChange={(e) => setPreviewPrompt(e.target.value)}
                       className="flex-1 bg-transparent px-4 py-2.5 outline-none text-slate-200 placeholder-slate-500 text-sm resize-none min-h-[48px] scrollbar-none"
-                      disabled={generationStatus === 'loading' || isRefining}
+                      disabled={isRefining}
                       rows={Math.max(1, Math.min(5, Math.ceil((previewPrompt.length + 1) / 45)))}
                     />
                     {isAuthenticated && (
                       <button
                         type="button"
                         onClick={handleRefine}
-                        disabled={generationStatus === 'loading' || isRefining || !previewPrompt.trim()}
+                        disabled={isRefining || !previewPrompt.trim()}
                         className="px-4 py-3 bg-indigo-600/10 hover:bg-indigo-600/20 text-indigo-400 font-semibold text-sm rounded-xl transition-all border border-indigo-500/20 flex items-center justify-center gap-2 disabled:opacity-50 disabled:pointer-events-none"
                       >
                         {isRefining ? (
@@ -242,20 +274,10 @@ export default function Landing() {
                     )}
                     <button
                       type="submit"
-                      disabled={generationStatus === 'loading' || isRefining || !previewPrompt.trim()}
+                      disabled={isRefining || !previewPrompt.trim()}
                       className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm px-6 py-3 rounded-xl transition-all shadow-md shadow-indigo-600/10 hover:shadow-indigo-600/20 active:scale-95 disabled:opacity-50 disabled:pointer-events-none flex items-center justify-center gap-2"
                     >
-                      {generationStatus === 'loading' ? (
-                        <>
-                          <svg className="animate-spin h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                          </svg>
-                          Processing...
-                        </>
-                      ) : (
-                        'Generate'
-                      )}
+                      Generate
                     </button>
                   </div>
 
@@ -277,7 +299,7 @@ export default function Landing() {
                                     ? 'bg-indigo-600/10 border-indigo-500 text-indigo-400'
                                     : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
                                 }`}
-                                disabled={generationStatus === 'loading' || isRefining}
+                                disabled={isRefining}
                               >
                                 {ratio}
                               </button>
@@ -299,7 +321,7 @@ export default function Landing() {
                                     ? 'bg-slate-900 border border-slate-800 text-indigo-400'
                                     : 'text-slate-500 hover:text-slate-300'
                                 }`}
-                                disabled={generationStatus === 'loading' || isRefining}
+                                disabled={isRefining}
                               >
                                 {num}
                               </button>
@@ -310,11 +332,28 @@ export default function Landing() {
                     </div>
                   )}
                 </form>
+
+                {/* Active jobs indicator */}
+                {activeJobs.length > 0 && (
+                  <div className="max-w-xl mx-auto lg:mx-0 w-full">
+                    <div className="p-3 bg-slate-900/60 border border-slate-800/80 rounded-xl backdrop-blur-sm">
+                      <div className="flex items-center gap-2 text-xs text-indigo-400 font-semibold">
+                        <svg className="animate-spin h-3 w-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        {activeJobs.length} job{activeJobs.length > 1 ? 's' : ''} generating...
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">{progressMessage}</p>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Right Column: Hero Image Showcase / Live generation */}
+              {/* Right Column: Streaming Image Gallery */}
               <div className="lg:col-span-5 relative w-full max-w-md lg:max-w-none mx-auto">
-                {generationStatus === 'idle' && (
+                {streamedImages.length === 0 && activeJobs.length === 0 ? (
+                  /* Hero placeholder when no images and no active jobs */
                   <div className="relative p-2.5 bg-slate-900/60 border border-slate-800 rounded-3xl overflow-hidden shadow-2xl backdrop-blur-sm transition-all duration-300">
                     <div className="absolute inset-0 bg-gradient-to-tr from-indigo-500/20 via-purple-500/20 to-pink-500/20 pointer-events-none rounded-3xl" />
                     <img
@@ -327,112 +366,75 @@ export default function Landing() {
                       <p className="text-sm font-medium text-slate-200">"An abstract representation of an AI synthesizing beautiful artwork..."</p>
                     </div>
                   </div>
-                )}
+                ) : (
+                  /* Image gallery — shows all streamed images */
+                  <div className="space-y-4">
+                    {/* Active job loading indicator */}
+                    {activeJobs.length > 0 && (
+                      <div className="relative p-6 bg-slate-900/60 border border-slate-800/80 rounded-3xl shadow-2xl backdrop-blur-md flex flex-col items-center justify-center min-h-[200px] transition-all duration-300">
+                        <div className="absolute inset-0 bg-gradient-to-tr from-indigo-500/10 via-purple-500/10 to-pink-500/10 animate-pulse pointer-events-none rounded-3xl" />
+                        <div className="relative w-16 h-16 flex items-center justify-center">
+                          <div className="absolute inset-0 rounded-full border-2 border-indigo-500/20 animate-ping" />
+                          <div className="absolute w-12 h-12 rounded-full border-t-2 border-r-2 border-indigo-500 animate-spin" />
+                          <svg className="w-6 h-6 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9.813 15.904L9 21l8.904-4.474m-8.904-.622L4 15.653m4.087-1.041l-1.39-4.872L11 9m0 0l2.303-4.872L15 9m-4 0v-4" />
+                          </svg>
+                        </div>
+                        <p className="mt-4 text-sm text-slate-400 font-medium animate-pulse">{progressMessage}</p>
+                      </div>
+                    )}
 
-                {generationStatus === 'loading' && (
-                  <div className="relative p-8 bg-slate-900/60 border border-slate-800/80 rounded-3xl shadow-2xl backdrop-blur-md flex flex-col items-center justify-center min-h-[400px] transition-all duration-300">
-                    <div className="absolute inset-0 bg-gradient-to-tr from-indigo-500/10 via-purple-500/10 to-pink-500/10 animate-pulse pointer-events-none rounded-3xl" />
-                    
-                    {/* Glowing progress scanner animation */}
-                    <div className="relative w-24 h-24 flex items-center justify-center">
-                      <div className="absolute inset-0 rounded-full border-2 border-indigo-500/20 animate-ping" />
-                      <div className="absolute w-16 h-16 rounded-full border-t-2 border-r-2 border-indigo-500 animate-spin" />
-                      <svg className="w-8 h-8 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9.813 15.904L9 21l8.904-4.474m-8.904-.622L4 15.653m4.087-1.041l-1.39-4.872L11 9m0 0l2.303-4.872L15 9m-4 0v-4" />
-                      </svg>
-                    </div>
-
-                    <h3 className="mt-8 text-lg font-bold text-white uppercase tracking-wider">Synthesizing</h3>
-                    <p className="mt-2 text-sm text-slate-450 text-center px-4 max-w-sm font-medium animate-pulse">{progressMessage}</p>
-                    
-                    {/* Intermediate stream display (if any image details are loaded) */}
-                    {generatedImages.length > 0 && (
-                      <div className="mt-6 w-full grid grid-cols-2 gap-2">
-                        {generatedImages.map((img, idx) => (
-                          <div key={idx} className="relative aspect-square rounded-lg border border-slate-850 overflow-hidden bg-slate-950 flex items-center justify-center">
+                    {/* Streamed images grid */}
+                    {streamedImages.length > 0 && (
+                      <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${streamedImages.length > 1 ? 2 : 1}, minmax(0, 1fr))` }}>
+                        {streamedImages.map((img) => (
+                          <div key={img.id} className="relative rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 group/img aspect-square">
                             {img.image_url ? (
-                              <img src={img.image_url} alt="Progress" className="w-full h-full object-cover animate-fadeIn" />
+                              <>
+                                <img
+                                  src={img.image_url}
+                                  alt="Generated masterpiece"
+                                  className="w-full h-full object-cover hover:scale-102 transition-transform duration-300"
+                                />
+                                <div className="absolute inset-0 bg-slate-950/70 opacity-0 group-hover/img:opacity-100 transition-opacity flex items-center justify-center gap-3">
+                                  <a
+                                    href={img.image_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-850 text-white transition-all hover:scale-105 active:scale-95"
+                                    title="View original"
+                                  >
+                                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                                    </svg>
+                                  </a>
+                                  <button
+                                    onClick={() => removeImage(img.id)}
+                                    className="p-2.5 rounded-xl bg-red-900/80 hover:bg-red-800 text-white transition-all hover:scale-105 active:scale-95"
+                                    title="Remove"
+                                  >
+                                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                    </svg>
+                                  </button>
+                                </div>
+                                {/* Prompt label */}
+                                <div className="absolute bottom-0 left-0 right-0 p-2 bg-gradient-to-t from-slate-950/90 to-transparent">
+                                  <p className="text-[10px] text-slate-400 truncate">{img.prompt}</p>
+                                </div>
+                              </>
                             ) : (
-                              <div className="animate-pulse text-xs text-indigo-400">Rendering...</div>
+                              <div className="w-full h-full flex flex-col items-center justify-center text-xs text-slate-500 font-semibold p-4">
+                                <svg className="w-6 h-6 text-red-500 mb-2 animate-bounce" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                                </svg>
+                                Failed
+                              </div>
                             )}
                           </div>
                         ))}
                       </div>
                     )}
-                  </div>
-                )}
-
-                {generationStatus === 'success' && (
-                  <div className="relative p-4 bg-slate-900/60 border border-slate-800 rounded-3xl shadow-2xl backdrop-blur-sm transition-all duration-300 space-y-4">
-                    <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${generatedImages.length > 1 ? 2 : 1}, minmax(0, 1fr))` }}>
-                      {generatedImages.map((img) => (
-                        <div key={img.id} className="relative rounded-2xl overflow-hidden border border-slate-800 bg-slate-950 group/img aspect-square">
-                          {img.image_url ? (
-                            <>
-                              <img
-                                src={img.image_url}
-                                alt="Generated masterpiece"
-                                className="w-full h-full object-cover hover:scale-102 transition-transform duration-300"
-                              />
-                              <div className="absolute inset-0 bg-slate-950/70 opacity-0 group-hover/img:opacity-100 transition-opacity flex items-center justify-center gap-3">
-                                <a
-                                  href={img.image_url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="p-2.5 rounded-xl bg-slate-900 hover:bg-slate-850 text-white transition-all hover:scale-105 active:scale-95"
-                                  title="View original"
-                                >
-                                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                                  </svg>
-                                </a>
-                              </div>
-                            </>
-                          ) : (
-                            <div className="w-full h-full flex flex-col items-center justify-center text-xs text-slate-500 font-semibold p-4">
-                              <svg className="w-6 h-6 text-red-500 mb-2 animate-bounce" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                              </svg>
-                              Failed
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 bg-slate-950/60 p-3 rounded-xl border border-slate-850">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[10px] text-indigo-400 font-bold uppercase tracking-wider">Prompt Used</p>
-                        <p className="text-xs font-semibold text-slate-300 truncate mt-0.5">{previewPrompt}</p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          setGenerationStatus('idle');
-                          setPreviewPrompt('');
-                        }}
-                        className="text-xs font-bold text-indigo-400 hover:text-indigo-350 bg-indigo-500/10 hover:bg-indigo-500/25 px-3 py-2 rounded-lg transition-colors flex-shrink-0"
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {generationStatus === 'failed' && (
-                  <div className="relative p-8 bg-slate-900/60 border border-slate-800 rounded-3xl shadow-2xl backdrop-blur-md flex flex-col items-center justify-center min-h-[400px] transition-all duration-300">
-                    <div className="h-16 w-16 rounded-full bg-red-500/10 text-red-450 flex items-center justify-center mb-6">
-                      <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
-                      </svg>
-                    </div>
-                    <h3 className="text-lg font-bold text-white">Generation Failed</h3>
-                    <p className="mt-2 text-sm text-slate-450 text-center px-4 max-w-sm font-medium leading-relaxed">{progressMessage}</p>
-                    <button
-                      onClick={() => setGenerationStatus('idle')}
-                      className="mt-6 text-sm font-bold text-slate-300 hover:text-white bg-slate-950 border border-slate-800 hover:border-slate-700 px-5 py-2.5 rounded-xl shadow-lg transition-all"
-                    >
-                      Try Again
-                    </button>
                   </div>
                 )}
               </div>
