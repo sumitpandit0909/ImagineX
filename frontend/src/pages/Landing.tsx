@@ -5,6 +5,7 @@ import { useAuth } from '../contextapi/authContext';
 import { useAppDispatch } from '../store/hooks';
 import { createJob, modifyPrompt } from '../store/jobsSlice';
 import heroImg from '../assets/hero_generation.png';
+import { API_BASE_URL } from '../utils/api';
 
 interface StreamedImage {
   id: string;
@@ -52,7 +53,7 @@ export default function Landing() {
       existing.close();
     }
 
-    const sse = new EventSource(`/api/job/${jobId}/stream`);
+    const sse = new EventSource(`${API_BASE_URL}/api/job/${jobId}/stream`);
     eventSourceRef.current.set(jobId, sse);
 
     sse.addEventListener('image ready ', (e: MessageEvent) => {
