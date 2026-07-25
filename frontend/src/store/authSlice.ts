@@ -1,5 +1,5 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit'
-import axios from 'axios';
+import api from '../utils/api';
 
 interface User {
     id: string;
@@ -29,7 +29,7 @@ export const signUp = createAsyncThunk(
     'auth/signUp',
     async (credentials: { email: string; password: string }, { rejectWithValue }) => {
         try {
-            const response = await axios.post('/api/auth/signup', credentials);
+            const response = await api.post('/api/auth/signup', credentials);
             return response.data;
         } catch (err: any) {
             return rejectWithValue(err.response?.data?.detail || 'Something went wrong');
@@ -41,7 +41,7 @@ export const login = createAsyncThunk(
     'auth/login',
     async (credentials: { email: string; password: string }, { rejectWithValue }) => {
         try {
-            const response = await axios.post('/api/auth/login', credentials);
+            const response = await api.post('/api/auth/login', credentials);
             return response.data;
         } catch (err: any) {
             return rejectWithValue(err.response?.data?.detail || 'Something went wrong');

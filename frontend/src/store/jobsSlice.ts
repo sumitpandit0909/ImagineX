@@ -1,5 +1,5 @@
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit'
-import axios from 'axios'
+import api from '../utils/api'
 import type { RootState } from './index'
 
 
@@ -47,7 +47,7 @@ export const createJob = createAsyncThunk(
             const state = getState() as RootState
             const token = state.auth.token;
 
-            const response = await axios.post('/api/jobs', jobRequest, {
+            const response = await api.post('/api/jobs', jobRequest, {
                 headers: {
                     Authorization: `Bearer ${token}`
                 }
@@ -68,7 +68,7 @@ export const fetchJOb = createAsyncThunk(
             const state = getState() as RootState;
             const token = state.auth.token;
 
-            const response = await axios.get(`/api/job/${jobId}`, {
+            const response = await api.get(`/api/job/${jobId}`, {
                 headers: {
                     Authorization: `Bearer ${token}`
                 }
@@ -85,7 +85,7 @@ export const modifyPrompt = createAsyncThunk(
     async (prompt: string, { rejectWithValue }) => {
 
         try {
-            const response = await axios.post('/api/modify-prompt', null, {
+            const response = await api.post('/api/modify-prompt', null, {
                 params: {
                     prompt: prompt
                 }

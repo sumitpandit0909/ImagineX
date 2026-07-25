@@ -9,4 +9,7 @@ wheels/
 # Virtual environments
 .venv
 .env
-frontend/
+
+# Frontend (Vercel) - keep source, ignore build artifacts
+frontend/node_modules/
+frontend/dist/
